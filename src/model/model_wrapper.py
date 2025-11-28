@@ -1,3 +1,5 @@
+### needs to put extra loss function in model_wrapper.py bring in gaussianroom components here by importing necessary files
+from .decoder.gaussianroom_decoder import GaussianRoomDecoder,GaussianRoomLoss
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol, runtime_checkable
@@ -11,7 +13,7 @@ from lightning.pytorch import LightningModule
 from lightning.pytorch.loggers.wandb import WandbLogger
 from lightning.pytorch.utilities import rank_zero_only
 from torch import Tensor, nn, optim
-
+ 
 from ..dataset.data_module import get_data_shim
 from ..dataset.types import BatchedExample
 from ..evaluation.metrics import compute_lpips, compute_psnr, compute_ssim
@@ -104,23 +106,74 @@ class ModelWrapper(LightningModule):
 
         # This is used for testing.
         self.benchmarker = Benchmarker()
+        self.gaussian_room_loss = GaussianRoomLoss()
 
     def training_step(self, batch, batch_idx):
         batch: BatchedExample = self.data_shim(batch)
         _, _, _, h, w = batch["target"]["image"].shape
 
         # Run the model.
-        gaussians = self.encoder(batch["context"], self.global_step, False)
-        output = self.decoder.forward(
-            gaussians,
-            batch["target"]["extrinsics"],
-            batch["target"]["intrinsics"],
-            batch["target"]["near"],
-            batch["target"]["far"],
-            (h, w),
-            depth_mode=self.train_cfg.depth_mode,
-        )
+        if hasattr(self.encoder, "forward_with_features"):
+            # your modified encoder should implement this
+            enc_out = self.encoder.forward_with_features(
+                batch["context"],  # BatchedViews
+                self.global_step,
+                deterministic=False,
+            )
+            gaussians = enc_out["gaussians"]
+            image_features = enc_out.get("image_features", None)
+        else:
+            # fallback to original behaviour if the encoder
+            # doesn't expose features (keeps code robust)
+            gaussians = self.encoder(
+                batch["context"],
+                self.global_step,
+                False,
+            )
+            image_features = None   
+        # gaussians = self.encoder(batch["context"], self.global_step, False)
+                # --------------------------------------------------
+        # 2) Decode: render RGB (+ optionally SDF outputs)
+        # --------------------------------------------------
+        # You need to extend Decoder.forward to accept
+        # image_features and optionally return sdf_outputs.
+        # Example API:
+        #   output, sdf_outputs = decoder.forward(..., image_features=image_features)
+        if image_features is not None:
+            output, sdf_outputs = self.decoder.forward(
+                gaussians,
+                batch["target"]["extrinsics"],
+                batch["target"]["intrinsics"],
+                batch["target"]["near"],
+                batch["target"]["far"],
+                (h, w),
+                depth_mode=self.train_cfg.depth_mode,
+                image_features=image_features,
+            )
+        else:
+            # original API: just render
+            output = self.decoder.forward(
+                gaussians,
+                batch["target"]["extrinsics"],
+                batch["target"]["intrinsics"],
+                batch["target"]["near"],
+                batch["target"]["far"],
+                (h, w),
+                depth_mode=self.train_cfg.depth_mode,
+            )
+            sdf_outputs = None
+
         target_gt = batch["target"]["image"]
+        # output = self.decoder.forward(
+        #     gaussians,
+        #     batch["target"]["extrinsics"],
+        #     batch["target"]["intrinsics"],
+        #     batch["target"]["near"],
+        #     batch["target"]["far"],
+        #     (h, w),
+        #     depth_mode=self.train_cfg.depth_mode,
+        # )
+        # target_gt = batch["target"]["image"]
 
         # Compute metrics.
         psnr_probabilistic = compute_psnr(
@@ -137,6 +190,33 @@ class ModelWrapper(LightningModule):
             total_loss = total_loss + loss
         self.log("loss/total", total_loss)
 
+        # --------------------------------------------------
+        # 5) GaussianRoom SDF / prior loss (if sdf_outputs present)
+        # --------------------------------------------------
+        if sdf_outputs is not None and self.gaussian_room_loss is not None:
+            # Map batch fields onto the dict your GaussianRoomLoss expects.
+            # Adjust keys to your implementation.
+            sdf_loss, loss_dict = self.gaussian_room_loss(
+                sdf_outputs,
+                {
+                    # these assume you added depth / normals to the batch + renderer
+                    "depth": batch["target"].get("depth", None),
+                    "rendered_depth": getattr(output, "depth", None),
+                    "rendered_normals": getattr(output, "normals", None),
+                    "K": batch["target"]["intrinsics"],
+                    "poses": batch["target"]["extrinsics"],
+                },
+            )
+
+            total_loss = total_loss + sdf_loss
+
+            # Log GaussianRoom losses
+            self.log("loss/gaussianroom_sdf", sdf_loss)
+            for k, v in loss_dict.items():
+                self.log(f"loss/gaussianroom/{k}", v)
+
+        self.log("loss/total", total_loss)
+
         if self.global_rank == 0:
             print(
                 f"train step {self.global_step}; "
@@ -145,11 +225,24 @@ class ModelWrapper(LightningModule):
                 f"loss = {total_loss:.6f}"
             )
 
-        # Tell the data loader processes about the current step.
         if self.step_tracker is not None:
             self.step_tracker.set_step(self.global_step)
 
         return total_loss
+        # if self.global_rank == 0:
+        #     print(
+        #         f"train step {self.global_step}; "
+        #         f"scene = {batch['scene']}; "
+        #         f"context = {batch['context']['index'].tolist()}; "
+        #         f"loss = {total_loss:.6f}"
+        #     )
+
+        # # Tell the data loader processes about the current step.
+        # if self.step_tracker is not None:
+        #     self.step_tracker.set_step(self.global_step)
+        
+        # ### needs to update loss here and bring in extra .py files for gaussianroom components
+        # return total_loss
 
     def test_step(self, batch, batch_idx):
         batch: BatchedExample = self.data_shim(batch)
